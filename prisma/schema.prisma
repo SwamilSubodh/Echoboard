@@ -1,0 +1,203 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum Role {
+  OWNER
+  ADMIN
+  MEMBER
+}
+
+enum Plan {
+  FREE
+  PRO
+  TEAM
+}
+
+/// Mirrors the states of a Razorpay subscription.
+enum SubscriptionStatus {
+  CREATED // checkout opened, nothing paid
+  AUTHENTICATED // card approved, first charge is in the future
+  ACTIVE
+  PAST_DUE // a renewal failed and the gateway is retrying
+  HALTED // the gateway gave up retrying
+  CANCELLED
+}
+
+enum CancelRequest {
+  NOW
+  AT_PERIOD_END
+}
+
+enum FeedbackKind {
+  IDEA
+  BUG
+  PRAISE
+}
+
+/// A person. Not tenant data: one person can belong to many organisations.
+model User {
+  id           String       @id @default(cuid())
+  email        String       @unique
+  name         String
+  passwordHash String
+  createdAt    DateTime     @default(now())
+  memberships  Membership[]
+}
+
+/// The tenant. Every table below it carries an organisationId.
+model Organisation {
+  id            String         @id @default(cuid())
+  name          String
+  slug          String         @unique
+  createdAt     DateTime       @default(now())
+  deletedAt     DateTime?
+  memberships   Membership[]
+  invites       Invite[]
+  subscriptions Subscription[]
+  payments      Payment[]
+  usage         UsageCounter[]
+  feedback      Feedback[]
+  auditLogs     AuditLog[]
+  emails        Email[]
+}
+
+model Membership {
+  id             String       @id @default(cuid())
+  organisationId String
+  organisation   Organisation @relation(fields: [organisationId], references: [id], onDelete: Cascade)
+  userId         String
+  user           User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role           Role
+  createdAt      DateTime     @default(now())
+
+  @@unique([organisationId, userId])
+  @@index([userId])
+}
+
+model Invite {
+  id             String       @id @default(cuid())
+  organisationId String
+  organisation   Organisation @relation(fields: [organisationId], references: [id], onDelete: Cascade)
+  email          String
+  role           Role
+  expiresAt      DateTime
+  acceptedAt     DateTime?
+  revokedAt      DateTime?
+  createdAt      DateTime     @default(now())
+
+  @@index([organisationId, email])
+}
+
+/// One row per subscription at the gateway. An organisation can have several
+/// over time, and two at once while it changes plan.
+model Subscription {
+  id                 String             @id @default(cuid())
+  organisationId     String
+  organisation       Organisation       @relation(fields: [organisationId], references: [id], onDelete: Cascade)
+  gatewayId          String             @unique
+  plan               Plan
+  status             SubscriptionStatus @default(CREATED)
+  /// Set when billing starts later, as it does for a downgrade.
+  startsAt           DateTime?
+  /// When the customer approved it. The latest approval is the one that counts.
+  authenticatedAt    DateTime?
+  currentPeriodStart DateTime?
+  currentPeriodEnd   DateTime?
+  /// A cancellation we still have to send to the gateway.
+  cancelRequest      CancelRequest?
+  /// The gateway has confirmed that it ends with the current period.
+  cancelAtPeriodEnd  Boolean            @default(false)
+  /// Time of the newest event applied, so that late events can't undo newer ones.
+  lastEventAt        DateTime?
+  createdAt          DateTime           @default(now())
+  payments           Payment[]
+
+  @@index([organisationId])
+}
+
+model Payment {
+  id               String       @id @default(cuid())
+  organisationId   String
+  organisation     Organisation @relation(fields: [organisationId], references: [id], onDelete: Cascade)
+  subscriptionId   String
+  subscription     Subscription @relation(fields: [subscriptionId], references: [id], onDelete: Cascade)
+  /// Unique, so one gateway payment can never be recorded twice.
+  gatewayPaymentId String       @unique
+  plan             Plan
+  amountPaise      Int
+  currency         String
+  paidAt           DateTime
+
+  @@index([organisationId])
+}
+
+/// One row per organisation, metric and month.
+model UsageCounter {
+  id             String       @id @default(cuid())
+  organisationId String
+  organisation   Organisation @relation(fields: [organisationId], references: [id], onDelete: Cascade)
+  metric         String
+  periodStart    DateTime
+  count          Int          @default(0)
+
+  @@unique([organisationId, metric, periodStart])
+}
+
+model Feedback {
+  id             String       @id @default(cuid())
+  organisationId String
+  organisation   Organisation @relation(fields: [organisationId], references: [id], onDelete: Cascade)
+  kind           FeedbackKind
+  customer       String
+  message        String
+  done           Boolean      @default(false)
+  authorId       String
+  authorName     String
+  createdAt      DateTime     @default(now())
+
+  @@index([organisationId, createdAt])
+}
+
+/// Append-only. The tenant database role may not update or delete rows here.
+model AuditLog {
+  id             String       @id @default(cuid())
+  organisationId String
+  organisation   Organisation @relation(fields: [organisationId], references: [id], onDelete: Cascade)
+  /// An email address, or "payment gateway" for changes made by a webhook.
+  actor          String
+  action         String
+  detail         String
+  createdAt      DateTime     @default(now())
+
+  @@index([organisationId, createdAt])
+}
+
+/// An outbox. Rows are written in the same transaction as the change they
+/// describe, and sent afterwards.
+model Email {
+  id             String       @id @default(cuid())
+  organisationId String
+  organisation   Organisation @relation(fields: [organisationId], references: [id], onDelete: Cascade)
+  to             String
+  subject        String
+  body           String
+  createdAt      DateTime     @default(now())
+  sentAt         DateTime?
+
+  @@index([organisationId, createdAt])
+  @@index([sentAt])
+}
+
+/// Every gateway event we have handled. The primary key is the gateway's own
+/// event id, which is what makes the webhook idempotent.
+model WebhookEvent {
+  id         String   @id
+  type       String
+  receivedAt DateTime @default(now())
+}
